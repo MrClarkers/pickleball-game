@@ -3,8 +3,15 @@ import { useEffect, useRef } from 'react'
 const W = 320
 const H = 200
 const VPX = W / 2
-const VPY = 52
-const CHW = 148 // court half-width at player baseline
+
+// Court screen bounds — far baseline is VISIBLE, not a vanishing point
+const CRT = {
+  nearY:  192,  // y of player's baseline (bottom of court)
+  farY:   70,   // y of opponent's baseline (top of court, visible)
+  nearHW: 148,  // court half-width at near baseline
+  farHW:  40,   // court half-width at far baseline
+}
+const HORIZON_Y = 56  // sky/background boundary, above the far baseline
 
 // Real pickleball court: 44ft total, 7ft kitchen from net = 15ft from baseline
 const Z_KIT_NEAR = 15 / 44  // 0.341
@@ -39,6 +46,7 @@ function tone(freq, endFreq, dur, vol = 0.13, type = 'square') {
 }
 function sfxHit()     { tone(750, 420, 0.06, 0.12) }
 function sfxOppHit()  { tone(520, 320, 0.06, 0.07) }
+function sfxBounce()  { tone(180, 120, 0.04, 0.06, 'sine') }
 function sfxPointWin() {
   tone(440, 440, 0.08, 0.1)
   setTimeout(() => tone(550, 550, 0.08, 0.1), 100)
@@ -58,9 +66,16 @@ function sfxLose() {
 }
 
 // --- Helpers ---
-function worldToScreen(wx, wz) {
-  const t = 1 - wz
-  return { x: VPX + wx * CHW * t, y: VPY + (H - VPY) * t }
+// wz: 0 = player baseline (near), 1 = opponent baseline (far)
+// cameraZ shifts the view based on player's depth position
+function worldToScreen(wx, wz, cameraZ = 0) {
+  const relZ = cameraZ > 0 ? (wz - cameraZ) / (1 - cameraZ) : wz
+  const t = Math.pow(Math.max(0, relZ), 0.58)
+  const hw = CRT.nearHW + (CRT.farHW - CRT.nearHW) * t
+  return {
+    x: VPX + wx * hw,
+    y: CRT.nearY + (CRT.farY - CRT.nearY) * t,
+  }
 }
 
 function rrect(ctx, x, y, w, h, r) {
@@ -128,54 +143,90 @@ export default function PickleballGame() {
       phase: 'start',
       ball: null,
       playerX: 0,
+      playerZ: 0,
+      playerVX: 0,      // lateral velocity — used to steer shots
       opponentX: 0,
       score: { player: 0, opponent: 0 },
       keys: {},
       canHit: false,
       hitFlash: 0,
       paused: false,
+      server: 'opponent',
+      serving: true,
+      serveExchange: 0,     // shots hit this rally; two-bounce rule active until >= 2
       message: 'PICKLEBALL',
       subMessage: 'PRESS SPACE TO SERVE',
     }
 
+    // Even server score = serve from right, odd = serve from left
+    function serveRight() {
+      const s = g.server === 'player' ? g.score.player : g.score.opponent
+      return s % 2 === 0
+    }
+
     function newBall(fromPlayer) {
       const sx = Math.max(-0.85, Math.min(0.85, fromPlayer ? g.playerX : g.opponentX))
-      const tx = Math.max(-0.85, Math.min(0.85, (Math.random() - 0.5) * 1.5))
+      let tx
+      if (g.serving) {
+        // Cross-court serve: right side → opponent's left half, left side → right half
+        const right = fromPlayer
+          ? (g.score.player % 2 === 0)
+          : (g.score.opponent % 2 === 0)
+        tx = right
+          ? -(0.25 + Math.random() * 0.55)  // opponent's left box
+          : (0.25 + Math.random() * 0.55)   // opponent's right box
+      } else {
+        tx = Math.max(-0.85, Math.min(0.85, (Math.random() - 0.5) * 1.5))
+      }
       return {
         startX: sx, targetX: tx, x: sx,
-        z: fromPlayer ? 0.05 : 0.95,
+        z: fromPlayer ? g.playerZ : 0.95,
         height: 0, elapsed: 0,
         duration: 1.3 + Math.random() * 0.2,
+        bounced: false,   // has the ball hit the court yet?
+        bt: 0.68,         // fraction of flight time when bounce occurs (~kitchen line depth)
         dir: fromPlayer ? 'toOpponent' : 'toPlayer',
       }
+    }
+
+    function startNextRally(server) {
+      g.server = server
+      g.serving = true
+      g.serveExchange = 0
+      g.phase = 'playing'
+      g.ball = newBall(server === 'player')
+      if (server === 'player') g.playerZ = 0
+      g.message = ''
+      g.subMessage = ''
     }
 
     function awardPoint(winner) {
       g.phase = 'point'
       g.canHit = false
-      if (winner === 'player') {
-        g.score.player++
-        g.message = 'NICE SHOT!'
-        g.subMessage = ''
-        g.score.player >= 11 ? sfxWin() : sfxPointWin()
-      } else {
-        g.score.opponent++
-        g.message = 'POINT!'
-        g.subMessage = 'for CPU'
-        g.score.opponent >= 11 ? sfxLose() : sfxPointLose()
-      }
-      setTimeout(() => {
-        if (g.score.player >= 11 || g.score.opponent >= 11) {
-          g.phase = 'gameover'
-          g.message = g.score.player >= 11 ? 'YOU WIN!' : 'CPU WINS!'
-          g.subMessage = 'SPACE TO PLAY AGAIN'
+
+      if (winner === g.server) {
+        // Server wins rally — scores a point, keeps serve
+        g.score[winner]++
+        g.message = winner === 'player' ? 'POINT!' : 'POINT!'
+        g.subMessage = winner === 'player' ? '' : 'for CPU'
+        winner === 'player' ? sfxPointWin() : sfxPointLose()
+        if (g.score[winner] >= 11) {
+          setTimeout(() => {
+            g.phase = 'gameover'
+            g.message = winner === 'player' ? 'YOU WIN!' : 'CPU WINS!'
+            g.subMessage = 'SPACE TO PLAY AGAIN'
+            winner === 'player' ? sfxWin() : sfxLose()
+          }, 1400)
         } else {
-          g.phase = 'playing'
-          g.ball = newBall(winner === 'player')
-          g.message = ''
-          g.subMessage = ''
+          setTimeout(() => startNextRally(winner), 1400)
         }
-      }, 1400)
+      } else {
+        // Receiver wins — SIDEOUT, serve changes, no point
+        tone(300, 250, 0.12, 0.08)
+        g.message = 'SIDEOUT!'
+        g.subMessage = winner === 'player' ? 'YOUR SERVE' : 'CPU SERVE'
+        setTimeout(() => startNextRally(winner), 1600)
+      }
     }
 
     // Opponent speed — limited so wide shots beat them
@@ -184,46 +235,69 @@ export default function PickleballGame() {
     function update(dt) {
       if (g.phase !== 'playing' || g.paused) return
 
-      // Player movement
+      // Player movement — left/right and toward/away from net
       const PSPEED = 1.55
+      const PDEPTH = 0.75
+      const prevX = g.playerX
       if (g.keys['ArrowLeft'])  g.playerX = Math.max(-0.85, g.playerX - PSPEED * dt)
       if (g.keys['ArrowRight']) g.playerX = Math.min(0.85,  g.playerX + PSPEED * dt)
+      g.playerVX = (g.playerX - prevX) / dt
+      if (g.keys['ArrowUp'])    g.playerZ = Math.min(Z_KIT_NEAR, g.playerZ + PDEPTH * dt)
+      if (g.keys['ArrowDown'])  g.playerZ = Math.max(0, g.playerZ - PDEPTH * dt)
 
       const ball = g.ball
       ball.elapsed += dt
       const t = Math.min(ball.elapsed / ball.duration, 1)
+      const { bt } = ball
 
-      ball.z = ball.dir === 'toPlayer' ? 0.95 - 0.9 * t : 0.05 + 0.9 * t
+      // --- Ball position with bounce ---
+      const startZ = ball.dir === 'toPlayer' ? 0.95 : g.playerZ
+      const endZ   = ball.dir === 'toPlayer' ? 0.05 : 0.95
+      ball.z = startZ + (endZ - startZ) * t
       ball.x = ball.startX + (ball.targetX - ball.startX) * t
-      ball.height = Math.sin(t * Math.PI) * 0.55
+
+      if (t < bt) {
+        // First arc — descending toward bounce point
+        ball.height = Math.sin(Math.PI * (t / bt)) * 0.55
+      } else {
+        // Post-bounce — low rising arc
+        const p = (t - bt) / (1 - bt)
+        ball.height = Math.sin(Math.PI * p) * 0.22
+        if (!ball.bounced) {
+          ball.bounced = true
+          g.serveExchange++
+          sfxBounce()
+        }
+      }
 
       if (g.hitFlash > 0) g.hitFlash = Math.max(0, g.hitFlash - dt * 5)
 
-      // Opponent AI — reacts after 15% of flight, moves at limited speed
+      // Opponent AI — starts tracking after 15% of flight
       if (ball.dir === 'toOpponent' && t > 0.15) {
         const dx = ball.targetX - g.opponentX
         const step = Math.sign(dx) * Math.min(Math.abs(dx), OPP_SPEED * dt)
         g.opponentX = Math.max(-0.85, Math.min(0.85, g.opponentX + step))
       }
 
-      // Ball reached player — miss → opponent scores
+      // Ball second-bounced on player's side — opponent scores
       if (ball.dir === 'toPlayer' && t >= 1) {
         awardPoint('opponent')
         return
       }
 
-      // Ball reached opponent
+      // Ball second-bounced on opponent's side
       if (ball.dir === 'toOpponent' && t >= 1) {
         const miss = Math.abs(g.opponentX - ball.targetX)
         if (miss < 0.26) {
           sfxOppHit()
-          // Opponent aims slightly away from player
+          g.serving = false
           const tx = Math.max(-0.85, Math.min(0.85,
             -ball.targetX * 0.4 + (Math.random() - 0.5) * 1.1))
           g.ball = {
             startX: ball.targetX, targetX: tx, x: ball.targetX,
             z: 0.95, height: 0, elapsed: 0,
             duration: 1.25 + Math.random() * 0.25,
+            bounced: false, bt: 0.68,
             dir: 'toPlayer',
           }
         } else {
@@ -232,52 +306,62 @@ export default function PickleballGame() {
         return
       }
 
-      // Hit window
-      g.canHit = ball.dir === 'toPlayer' && ball.z < 0.22
+      // Hit window — two-bounce rule: must wait for bounce during first 2 exchanges
+      const mustBounce = g.serveExchange < 2
+      g.canHit = ball.dir === 'toPlayer'
+        && (!mustBounce || ball.bounced)
+        && Math.abs(ball.z - g.playerZ) < 0.18
         && Math.abs(ball.x - g.playerX) < 0.38
     }
 
     function draw() {
-      // Sky
-      ctx.fillStyle = '#0c1530'
-      ctx.fillRect(0, 0, W, H)
+      const ws = worldToScreen  // camera is fixed; player paddle moves in world space
 
-      // Stars
+      // ---- SKY ----
+      ctx.fillStyle = '#0c1530'
+      ctx.fillRect(0, 0, W, HORIZON_Y)
       ctx.fillStyle = '#ffffff'
       STARS.forEach(([x, y]) => ctx.fillRect(x, y, 1, 1))
 
-      // Bleacher silhouette behind horizon
-      ctx.fillStyle = '#161625'
-      ctx.fillRect(0, VPY - 12, W, 16)
-      // Bleacher structure
-      ctx.fillStyle = '#1f1f35'
-      for (let bx = 10; bx < W; bx += 22) {
-        ctx.fillRect(bx, VPY - 10, 14, 12)
+      // ---- BACK WALL / BLEACHERS ----
+      ctx.fillStyle = '#1a2030'
+      ctx.fillRect(0, HORIZON_Y, W, CRT.farY - HORIZON_Y + 2)
+      ctx.fillStyle = '#222835'
+      for (let bx = 8; bx < W; bx += 20) {
+        ctx.fillRect(bx, HORIZON_Y + 1, 13, CRT.farY - HORIZON_Y - 1)
       }
 
-      // ---- COURT ----
-      // Main surface (blue, like most competitive courts)
-      ctx.fillStyle = '#1a4fa8'
+      // ---- GREEN SURROUND ----
+      const surFL = { x: ws(-1, 1).x - 10, y: CRT.farY }
+      const surFR = { x: ws( 1, 1).x + 10, y: CRT.farY }
+      ctx.fillStyle = '#2d6b2d'
       ctx.beginPath()
-      ctx.moveTo(VPX, VPY)
-      ctx.lineTo(0, H)
-      ctx.lineTo(W, H)
-      ctx.closePath()
-      ctx.fill()
-
-      // Kitchen zones (slightly darker blue — distinctive NVZ color)
-      const kNL = worldToScreen(-1, Z_KIT_NEAR), kNR = worldToScreen(1, Z_KIT_NEAR)
-      const kFL = worldToScreen(-1, Z_KIT_FAR),  kFR = worldToScreen(1, Z_KIT_FAR)
-      const netL = worldToScreen(-1, Z_NET),      netR = worldToScreen(1, Z_NET)
-
-      // Player kitchen (kitchen line → net)
-      ctx.fillStyle = '#163d85'
-      ctx.beginPath()
-      ctx.moveTo(kNL.x, kNL.y); ctx.lineTo(kNR.x, kNR.y)
-      ctx.lineTo(netR.x, netR.y); ctx.lineTo(netL.x, netL.y)
+      ctx.moveTo(surFL.x, surFL.y); ctx.lineTo(surFR.x, surFR.y)
+      ctx.lineTo(W + 10, H + 4);    ctx.lineTo(-10, H + 4)
       ctx.closePath(); ctx.fill()
 
-      // Opponent kitchen (net → far kitchen line)
+      // ---- BLUE COURT SURFACE ----
+      const farL = ws(-1, 1), farR = ws(1, 1)
+      ctx.fillStyle = '#1a4fa8'
+      ctx.beginPath()
+      ctx.moveTo(farL.x, farL.y); ctx.lineTo(farR.x, farR.y)
+      ctx.lineTo(W + 10, H + 4);  ctx.lineTo(-10, H + 4)
+      ctx.closePath(); ctx.fill()
+
+      // Kitchen zones (darker blue NVZ)
+      const kNL = ws(-1, Z_KIT_NEAR), kNR = ws(1, Z_KIT_NEAR)
+      const kFL = ws(-1, Z_KIT_FAR),  kFR = ws(1, Z_KIT_FAR)
+      const netL = ws(-1, Z_NET),     netR = ws(1, Z_NET)
+
+      ctx.fillStyle = '#163d85'
+      // Player kitchen — only draw if visible (above screen bottom)
+      if (kNL.y < H) {
+        ctx.beginPath()
+        ctx.moveTo(kNL.x, Math.min(kNL.y, H + 4)); ctx.lineTo(kNR.x, Math.min(kNR.y, H + 4))
+        ctx.lineTo(netR.x, netR.y); ctx.lineTo(netL.x, netL.y)
+        ctx.closePath(); ctx.fill()
+      }
+      // Opponent kitchen
       ctx.beginPath()
       ctx.moveTo(netL.x, netL.y); ctx.lineTo(netR.x, netR.y)
       ctx.lineTo(kFR.x, kFR.y);  ctx.lineTo(kFL.x, kFL.y)
@@ -287,42 +371,74 @@ export default function PickleballGame() {
       ctx.strokeStyle = '#ffffff'
       ctx.lineWidth = 1
 
-      // Sidelines (vanishing point to near corners)
-      const bNL = worldToScreen(-1, 0.01), bNR = worldToScreen(1, 0.01)
-      ctx.beginPath(); ctx.moveTo(VPX, VPY); ctx.lineTo(bNL.x, bNL.y); ctx.stroke()
-      ctx.beginPath(); ctx.moveTo(VPX, VPY); ctx.lineTo(bNR.x, bNR.y); ctx.stroke()
+      // Sidelines
+      ctx.beginPath(); ctx.moveTo(farL.x, farL.y); ctx.lineTo(ws(-1, 0).x - 2, H + 2); ctx.stroke()
+      ctx.beginPath(); ctx.moveTo(farR.x, farR.y); ctx.lineTo(ws( 1, 0).x + 2, H + 2); ctx.stroke()
 
-      // Near baseline
-      ctx.beginPath(); ctx.moveTo(bNL.x, bNL.y); ctx.lineTo(bNR.x, bNR.y); ctx.stroke()
+      // Far baseline
+      ctx.beginPath(); ctx.moveTo(farL.x, farL.y); ctx.lineTo(farR.x, farR.y); ctx.stroke()
 
-      // Kitchen lines
-      ctx.beginPath(); ctx.moveTo(kNL.x, kNL.y); ctx.lineTo(kNR.x, kNR.y); ctx.stroke()
+      // Kitchen lines (only draw if on screen)
+      if (kNL.y < H) {
+        ctx.beginPath(); ctx.moveTo(kNL.x, kNL.y); ctx.lineTo(kNR.x, kNR.y); ctx.stroke()
+      }
       ctx.beginPath(); ctx.moveTo(kFL.x, kFL.y); ctx.lineTo(kFR.x, kFR.y); ctx.stroke()
 
-      // Center lines (baseline→kitchen only, NOT through the kitchen)
-      const cBL = worldToScreen(0, 0.01), cNK = worldToScreen(0, Z_KIT_NEAR)
-      const cFK = worldToScreen(0, Z_KIT_FAR)
-      ctx.beginPath(); ctx.moveTo(cBL.x, cBL.y); ctx.lineTo(cNK.x, cNK.y); ctx.stroke()
-      ctx.beginPath(); ctx.moveTo(cFK.x, cFK.y); ctx.lineTo(VPX, VPY + 2); ctx.stroke()
+      // Center lines — baseline to kitchen only
+      const cNK = ws(0, Z_KIT_NEAR), cFK = ws(0, Z_KIT_FAR), cF1 = ws(0, 1)
+      if (cNK.y < H) {
+        ctx.beginPath(); ctx.moveTo(VPX, H + 2); ctx.lineTo(cNK.x, cNK.y); ctx.stroke()
+      }
+      ctx.beginPath(); ctx.moveTo(cFK.x, cFK.y); ctx.lineTo(cF1.x, cF1.y); ctx.stroke()
+
+      // Kitchen line warning — flashes yellow when player is near the kitchen
+      if (kNL.y >= 0 && kNL.y < H) {
+        const nearKitchen = g.playerZ > Z_KIT_NEAR * 0.85
+        if (nearKitchen) {
+          ctx.strokeStyle = `rgba(255,220,0,${0.4 + 0.4 * Math.sin(Date.now() / 120)})`
+          ctx.lineWidth = 2
+          ctx.beginPath(); ctx.moveTo(kNL.x, kNL.y); ctx.lineTo(kNR.x, kNR.y); ctx.stroke()
+          ctx.lineWidth = 1
+        }
+      }
+
+      // ---- SERVE INDICATOR ----
+      // Highlight target service box when player is about to serve
+      if (g.server === 'player' && g.serving && g.phase === 'playing') {
+        const right = serveRight()
+        // Target box: opponent side, correct half, past their kitchen
+        const bxL = ws(right ? -1 : 0, Z_KIT_FAR)
+        const bxR = ws(right ? 0 : 1,  Z_KIT_FAR)
+        const bxFL = ws(right ? -1 : 0, 1)
+        const bxFR = ws(right ? 0 : 1,  1)
+        ctx.fillStyle = 'rgba(255,255,100,0.18)'
+        ctx.beginPath()
+        ctx.moveTo(bxL.x, bxL.y); ctx.lineTo(bxR.x, bxR.y)
+        ctx.lineTo(bxFR.x, bxFR.y); ctx.lineTo(bxFL.x, bxFL.y)
+        ctx.closePath(); ctx.fill()
+        ctx.strokeStyle = 'rgba(255,255,100,0.6)'
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.moveTo(bxL.x, bxL.y); ctx.lineTo(bxR.x, bxR.y)
+        ctx.lineTo(bxFR.x, bxFR.y); ctx.lineTo(bxFL.x, bxFL.y)
+        ctx.closePath(); ctx.stroke()
+      }
 
       // ---- NET ----
-      const netH = 14
-      // Posts
-      ctx.fillStyle = '#dddddd'
-      ctx.fillRect(netL.x - 1, netL.y - netH, 2, netH + 3)
-      ctx.fillRect(netR.x - 1, netR.y - netH, 2, netH + 3)
-      // White top tape
+      ctx.strokeStyle = '#ffffff'
+      ctx.lineWidth = 1
+      const netH = 13
+      ctx.fillStyle = '#cccccc'
+      ctx.fillRect(netL.x - 1, netL.y - netH, 2, netH + 2)
+      ctx.fillRect(netR.x - 1, netR.y - netH, 2, netH + 2)
       ctx.fillStyle = '#ffffff'
       ctx.fillRect(netL.x, netL.y - netH, netR.x - netL.x, 2)
-      // Mesh vertical lines
       ctx.strokeStyle = '#7a9abb'
-      ctx.lineWidth = 1
-      for (let i = 0; i <= 16; i++) {
-        const fx = netL.x + (netR.x - netL.x) * (i / 16)
-        const fy = netL.y + (netR.y - netL.y) * (i / 16)
+      for (let i = 0; i <= 14; i++) {
+        const fx = netL.x + (netR.x - netL.x) * (i / 14)
+        const fy = netL.y + (netR.y - netL.y) * (i / 14)
         ctx.beginPath(); ctx.moveTo(fx, fy - netH + 2); ctx.lineTo(fx, fy); ctx.stroke()
       }
-      // Horizontal wires
       for (let row = 1; row <= 3; row++) {
         const r = row / 4
         ctx.beginPath()
@@ -330,29 +446,28 @@ export default function PickleballGame() {
         ctx.lineTo(netR.x, netR.y - netH + 2 + (netH - 2) * r)
         ctx.stroke()
       }
-      // Bottom shadow
       ctx.strokeStyle = '#444'
       ctx.beginPath(); ctx.moveTo(netL.x, netL.y); ctx.lineTo(netR.x, netR.y); ctx.stroke()
 
       // ---- OPPONENT PADDLE ----
-      const oppPos = worldToScreen(g.opponentX, 0.91)
+      const oppPos = ws(g.opponentX, 0.91)
       drawPaddle(ctx, oppPos.x, oppPos.y + 5, 0.42, '#dd2222', '#771111')
 
       // ---- BALL ----
       if (g.ball && g.phase !== 'start') {
         const { ball } = g
-        const persp = 1 - ball.z
+        const bs = ws(ball.x, ball.z)
+        const persp = Math.max(0.1, 1 - ball.z)
         const bSize = Math.max(1, Math.round(1 + persp * 3.5))
-        // Court shadow
-        const shadow = worldToScreen(ball.x, ball.z)
+        const courtH = CRT.nearY - CRT.farY
+        // Shadow
+        const shadow = ws(ball.x, ball.z)
         ctx.fillStyle = 'rgba(0,0,0,0.45)'
         ctx.fillRect(shadow.x - bSize, shadow.y - 1, bSize * 2, 2)
-        // Ball (yellow-green like a real pickleball)
-        const bs = { ...worldToScreen(ball.x, ball.z) }
-        bs.y -= ball.height * (H - VPY) * persp * 1.1
+        // Ball lifted above court by height
+        bs.y -= ball.height * courtH * (1 - ball.z * 0.4) * 0.85
         ctx.fillStyle = '#d4e832'
         ctx.fillRect(bs.x - bSize, bs.y - bSize, bSize * 2, bSize * 2)
-        // Hole dots when close enough
         if (bSize >= 3) {
           ctx.fillStyle = 'rgba(0,0,0,0.28)'
           ctx.fillRect(bs.x - 1, bs.y - 1, 1, 1)
@@ -361,10 +476,12 @@ export default function PickleballGame() {
         }
       }
 
-      // ---- PLAYER PADDLE (first person) ----
-      const psx = Math.round(VPX + g.playerX * CHW * 0.78)
-      const py = H - 10
-
+      // ---- PLAYER PADDLE ----
+      // Paddle lives at the player's world position — moves up screen as player advances
+      const pPos = worldToScreen(g.playerX, g.playerZ)
+      const psx = Math.round(pPos.x)
+      const py  = Math.round(pPos.y) + 4
+      const pSc = 1.15 - g.playerZ * 0.6  // slightly smaller near the net
       if (g.canHit) {
         ctx.fillStyle = 'rgba(255,255,0,0.1)'
         ctx.fillRect(psx - 22, py - 32, 44, 32)
@@ -372,22 +489,31 @@ export default function PickleballGame() {
         ctx.lineWidth = 1
         ctx.strokeRect(psx - 19, py - 30, 38, 29)
       }
-
-      drawPaddle(ctx, psx, py, 1.15,
-        g.hitFlash > 0 ? '#88ffaa' : '#22cc44',
-        '#116622')
+      drawPaddle(ctx, psx, py, pSc,
+        g.hitFlash > 0 ? '#88ffaa' : '#22cc44', '#116622')
 
       // ---- HUD ----
       ctx.fillStyle = '#ffffff'
       ctx.font = '7px monospace'
       ctx.fillText(`YOU  ${g.score.player}`, 5, 11)
       ctx.fillText(`CPU  ${g.score.opponent}`, W - 56, 11)
-
-      // First-to-11 reminder at center
-      ctx.fillStyle = '#334'
+      ctx.fillStyle = '#334455'
       ctx.font = '5px monospace'
       const rem = 'FIRST TO 11'
       ctx.fillText(rem, VPX - ctx.measureText(rem).width / 2, 11)
+
+      // Serve side hint
+      if (g.server === 'player' && g.serving && g.phase === 'playing') {
+        const side = serveRight() ? 'SERVE RIGHT →' : '← SERVE LEFT'
+        ctx.fillStyle = '#ffff88'
+        ctx.font = '6px monospace'
+        ctx.fillText(side, VPX - ctx.measureText(side).width / 2, 22)
+      }
+      // Server indicator in score
+      ctx.fillStyle = '#ffff00'
+      ctx.font = '5px monospace'
+      if (g.server === 'player')   ctx.fillText('▶', 2, 20)
+      if (g.server === 'opponent') ctx.fillText('▶', W - 8, 20)
 
       // ---- PAUSE ----
       if (g.paused) {
@@ -416,7 +542,6 @@ export default function PickleballGame() {
         ctx.fillText(g.subMessage, (W - ctx.measureText(g.subMessage).width) / 2, H / 2 + 9)
       }
 
-      // Hit flash
       if (g.hitFlash > 0) {
         ctx.fillStyle = `rgba(255,255,255,${g.hitFlash * 0.17})`
         ctx.fillRect(0, 0, W, H)
@@ -438,7 +563,8 @@ export default function PickleballGame() {
         // Start / restart
         if (g.phase === 'start' || g.phase === 'gameover') {
           g.score = { player: 0, opponent: 0 }
-          g.playerX = 0; g.opponentX = 0
+          g.playerX = 0; g.playerZ = 0; g.opponentX = 0
+          g.server = 'opponent'; g.serving = true; g.serveExchange = 0
           g.phase = 'playing'; g.paused = false
           g.ball = newBall(false)
           g.message = ''; g.subMessage = ''
@@ -446,12 +572,28 @@ export default function PickleballGame() {
         }
         // Hit
         if (g.phase === 'playing' && !g.paused && g.canHit) {
-          const tx = Math.max(-0.85, Math.min(0.85,
-            g.playerX + (Math.random() - 0.5) * 0.55))
+          // Spin: lateral velocity steers the shot; clamped to ±1 units/s range
+          const spin = Math.max(-1, Math.min(1, g.playerVX)) * 0.35
+          let tx = g.playerX + spin + (Math.random() - 0.5) * 0.25
+
+          if (g.serving && g.server === 'player') {
+            // Serve must go cross-court — spin shifts landing within the target box
+            const right = serveRight()
+            const spinBias = spin * 0.5
+            if (right) {
+              tx = Math.max(-0.85, Math.min(-0.05, -0.45 + spinBias))
+            } else {
+              tx = Math.max(0.05, Math.min(0.85, 0.45 + spinBias))
+            }
+            g.serving = false
+          }
+
+          tx = Math.max(-0.85, Math.min(0.85, tx))
           g.ball = {
             startX: g.playerX, targetX: tx, x: g.playerX,
-            z: 0.05, height: 0, elapsed: 0,
+            z: g.playerZ, height: 0, elapsed: 0,
             duration: 1.25 + Math.random() * 0.2,
+            bounced: false, bt: 0.68,
             dir: 'toOpponent',
           }
           g.canHit = false
@@ -500,7 +642,7 @@ export default function PickleballGame() {
         }}
       />
       <div style={{ color: '#444', fontFamily: 'monospace', fontSize: 11, letterSpacing: 3 }}>
-        ◄ ► MOVE &nbsp;·&nbsp; SPACE HIT &nbsp;·&nbsp; P PAUSE
+        ◄ ► MOVE &nbsp;·&nbsp; ▲ ▼ DEPTH &nbsp;·&nbsp; SPACE HIT &nbsp;·&nbsp; P PAUSE
       </div>
     </div>
   )
